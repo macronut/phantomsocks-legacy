@@ -1,4 +1,9 @@
 # phantomsocks
+> [!NOTE]
+> This repository preserves the legacy version for Go 1.18 and older Go toolchains.
+> Active development has moved to the refactored repository: [macronut/phantomsocks](https://github.com/macronut/phantomsocks).
+
+
 A cross-platform proxy client/server for Linux/Windows/macOS with Pcap/RawSocket/WinDivert
 ## Usage
 ```
