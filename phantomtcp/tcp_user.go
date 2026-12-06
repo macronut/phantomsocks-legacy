@@ -78,10 +78,6 @@ func (outbound *Outbound) dial(host string, port int, header []byte, offset int,
 		return nil, nil, err
 	}
 
-	if hint&HINT_TLS1_3 != 0 {
-		header[2] = 0x4
-	}
-
 	if tfo {
 		var state uint8
 		if state, err = GetTCPState(conn); err != nil {

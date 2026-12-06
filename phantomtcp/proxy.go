@@ -222,6 +222,7 @@ func tcp_redirect(client net.Conn, addr *net.TCPAddr, domain string, header []by
 							logPrintln(4, domain, "version:", GetTLSVersionString(version))
 							return
 						}
+						header[2] = 0x04
 					}
 
 					if outbound.Hint&HINT_TLSFRAG != 0 {
