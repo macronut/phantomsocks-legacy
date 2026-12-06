@@ -443,7 +443,7 @@ func (outbound *Outbound) ProxyHandshake(conn net.Conn, synpacket *ConnectionInf
 		{
 			header := fmt.Sprintf("CONNECT %s HTTP/1.1\r\n", net.JoinHostPort(host, strconv.Itoa(port)))
 			if outbound.Authorization != "" {
-				header += fmt.Sprintf("Authorization: Basic %s\r\n", outbound.Authorization)
+				header += fmt.Sprintf("Proxy-Authorization: %s\r\n", outbound.Authorization)
 			}
 			header += "\r\n"
 			request := []byte(header)
@@ -506,7 +506,7 @@ func (outbound *Outbound) ProxyHandshake(conn net.Conn, synpacket *ConnectionInf
 			conn = tls.Client(conn, conf)
 			header := fmt.Sprintf("CONNECT %s HTTP/1.1\r\n", net.JoinHostPort(host, strconv.Itoa(port)))
 			if outbound.Authorization != "" {
-				header += fmt.Sprintf("Authorization: Basic %s\r\n", outbound.Authorization)
+				header += fmt.Sprintf("Proxy-Authorization: %s\r\n", outbound.Authorization)
 			}
 			header += "\r\n"
 			request := []byte(header)
@@ -570,10 +570,11 @@ func (outbound *Outbound) ProxyHandshake(conn net.Conn, synpacket *ConnectionInf
 				}
 			}
 
-			if err = socks5Negotiate(conn, "", ""); err != nil {
+			written, err := socks5Negotiate(conn, outbound.Username, outbound.Password)
+			if err != nil {
 				return nil, proxy_err
 			}
-			proxy_seq += 5
+			proxy_seq += uint32(written)
 
 			if outbound.DNS != "" {
 				_, ips := outbound.NSLookup(host, 0)

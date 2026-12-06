@@ -2,6 +2,7 @@ package phantomtcp
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -83,7 +84,7 @@ func socks5AddrReply(rep byte, addr *net.TCPAddr) []byte {
 }
 
 func isUnspecifiedIP(ip net.IP) bool {
-	return ip == nil || len(ip) == 0 || ip.IsUnspecified()
+	return len(ip) == 0 || ip.IsUnspecified()
 }
 
 func socks5BindRep(err error) byte {
@@ -409,38 +410,44 @@ func socks5BindRequest(bindIP net.IP, bindPort int) []byte {
 	return req
 }
 
-func socks5Negotiate(conn net.Conn, user, password string) error {
+func socks5Negotiate(conn net.Conn, user, password string) (int, error) {
 	proxyErr := errors.New("invalid proxy")
 	var b [2]byte
 
-	if user == "" {
-		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-			return err
+	if user == "" && password == "" {
+		n, err := conn.Write([]byte{0x05, 0x01, 0x00})
+		if err != nil {
+			return n, err
 		}
 		if err := ReadFull(conn, b[:]); err != nil {
-			return err
+			return n, err
 		}
 		if b[0] != 0x05 || b[1] != 0x00 {
-			return proxyErr
+			return n, proxyErr
 		}
-		return nil
+		return n, nil
 	}
 
-	if _, err := conn.Write([]byte{0x05, 0x02, 0x00, 0x02}); err != nil {
-		return err
+	if len(user) > 255 || len(password) > 255 {
+		return 0, errors.New("socks5 credentials exceed 255 bytes")
+	}
+
+	written, err := conn.Write([]byte{0x05, 0x02, 0x00, 0x02})
+	if err != nil {
+		return written, err
 	}
 	if err := ReadFull(conn, b[:]); err != nil {
-		return err
+		return written, err
 	}
 	if b[0] != 0x05 {
-		return proxyErr
+		return written, proxyErr
 	}
 	switch b[1] {
 	case 0x00:
-		return nil
+		return written, nil
 	case 0x02:
 	default:
-		return proxyErr
+		return written, proxyErr
 	}
 
 	ulen := len(user)
@@ -451,16 +458,18 @@ func socks5Negotiate(conn net.Conn, user, password string) error {
 	copy(req[2:2+ulen], user)
 	req[2+ulen] = byte(plen)
 	copy(req[3+ulen:], password)
-	if _, err := conn.Write(req); err != nil {
-		return err
+	n, err := conn.Write(req)
+	written += n
+	if err != nil {
+		return written, err
 	}
 	if err := ReadFull(conn, b[:]); err != nil {
-		return err
+		return written, err
 	}
 	if b[0] != 0x01 || b[1] != 0x00 {
-		return proxyErr
+		return written, proxyErr
 	}
-	return nil
+	return written, nil
 }
 
 func socks5ReadAddrReply(conn net.Conn) (byte, *net.TCPAddr, error) {
@@ -522,7 +531,7 @@ func DialTCPBind(cfg *SocksListenConfig) (net.Conn, *net.TCPAddr, error) {
 		return nil, nil, err
 	}
 
-	if err = socks5Negotiate(conn, cfg.User, cfg.Password); err != nil {
+	if _, err = socks5Negotiate(conn, cfg.User, cfg.Password); err != nil {
 		conn.Close()
 		return nil, nil, err
 	}
@@ -562,7 +571,7 @@ func SocksBindWaitInbound(conn net.Conn) (*net.TCPAddr, error) {
 	return peer, nil
 }
 
-func socks5ServerNegotiate(conn net.Conn) error {
+func socks5ServerNegotiate(conn net.Conn, user, password string) error {
 	var nmethods [1]byte
 	if _, err := io.ReadFull(conn, nmethods[:]); err != nil {
 		return err
@@ -577,18 +586,55 @@ func socks5ServerNegotiate(conn net.Conn) error {
 		return err
 	}
 
+	authRequired := user != "" || password != ""
+	var chosen byte = 0xff
 	for _, method := range methods {
-		if method == 0x00 {
-			_, err := conn.Write([]byte{0x05, 0x00})
-			return err
+		if !authRequired && method == 0x00 {
+			chosen = 0x00
+			break
+		}
+		if authRequired && method == 0x02 {
+			chosen = 0x02
+			break
 		}
 	}
-
-	_, err := conn.Write([]byte{0x05, 0xff})
-	if err != nil {
+	if _, err := conn.Write([]byte{0x05, chosen}); err != nil {
 		return err
 	}
-	return errors.New("no acceptable socks5 authentication method")
+	if chosen == 0xff {
+		return errors.New("socks5 no acceptable auth method")
+	}
+	if chosen != 0x02 {
+		return nil
+	}
+
+	var auth [2]byte
+	if _, err := io.ReadFull(conn, auth[:]); err != nil {
+		return err
+	}
+	if auth[0] != 0x01 {
+		return errors.New("socks5 auth version mismatch")
+	}
+	uname := make([]byte, auth[1])
+	if _, err := io.ReadFull(conn, uname); err != nil {
+		return err
+	}
+	var plen [1]byte
+	if _, err := io.ReadFull(conn, plen[:]); err != nil {
+		return err
+	}
+	passwd := make([]byte, plen[0])
+	if _, err := io.ReadFull(conn, passwd); err != nil {
+		return err
+	}
+	ok := subtle.ConstantTimeCompare(uname, []byte(user))&subtle.ConstantTimeCompare(passwd, []byte(password)) == 1
+	if _, err := conn.Write([]byte{0x01, map[bool]byte{true: 0x00, false: 0x01}[ok]}); err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("socks5 auth failed")
+	}
+	return nil
 }
 
 type socks5Request struct {
@@ -647,7 +693,7 @@ func socks5ReadRequest(conn net.Conn) (socks5Request, error) {
 	return request, nil
 }
 
-func SocksProxy(client net.Conn) {
+func SocksProxy(client net.Conn, user, password string) {
 	defer client.Close()
 
 	var cmd byte = 1
@@ -668,7 +714,7 @@ func SocksProxy(client net.Conn) {
 	}
 
 	if b[0] == 0x05 {
-		if err = socks5ServerNegotiate(client); err != nil {
+		if err = socks5ServerNegotiate(client, user, password); err != nil {
 			logPrintln(1, client.RemoteAddr(), err)
 			return
 		}
@@ -697,6 +743,10 @@ func SocksProxy(client net.Conn) {
 		}
 
 		if b[0] == 0x04 {
+			if user != "" || password != "" {
+				client.Write([]byte{0, 91, 0, 0, 0, 0, 0, 0})
+				return
+			}
 			if n > 8 && b[1] == 1 {
 				userEnd := 8 + bytes.IndexByte(b[8:n], 0)
 				port = int(binary.BigEndian.Uint16(b[2:4]))
