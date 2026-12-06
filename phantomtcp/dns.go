@@ -122,28 +122,8 @@ func TCPlookupDNS64(request []byte, address string, offset int, prefix []byte) (
 
 	count := int(binary.BigEndian.Uint16(response[6:8]))
 	for i := 0; i < count; i++ {
-		for {
-			if offset >= len(response) {
-				log.Println(offset)
-				return nil, nil
-			}
-			length := response[offset]
-			offset++
-			if length == 0 {
-				break
-			}
-			if length < 63 {
-				offset += int(length)
-				if offset+2 > len(response) {
-					log.Println(offset)
-					return nil, nil
-				}
-			} else {
-				offset++
-				break
-			}
-		}
-		if offset+2 > len(response) {
+		offset = GetNameOffset(response, offset)
+		if offset == 0 || offset+2 > len(response) {
 			log.Println(offset)
 			return nil, nil
 		}
@@ -413,56 +393,59 @@ func GetQName(buf []byte) (string, int, int) {
 }
 
 func GetName(buf []byte, offset int) (string, int) {
-	name := ""
-	for {
+	var name strings.Builder
+	next := 0
+	for jumps := 0; offset >= 0 && offset < len(buf); {
 		length := int(buf[offset])
 		offset++
 		if length == 0 {
-			break
+			if next != 0 {
+				return name.String(), next
+			}
+			return name.String(), offset
 		}
-		if name != "" {
-			name += "."
-		}
-		if length < 63 {
-			name += string(buf[offset : offset+length])
-			offset += int(length)
-			if offset+2 > len(buf) {
+		if length&0xC0 == 0xC0 {
+			if offset >= len(buf) || jumps >= 16 {
 				return "", offset
 			}
-		} else {
-			_offset := int(buf[offset])
-			_name, _ := GetName(buf, _offset)
-			name += _name
-			return name, offset + 1
+			if next == 0 {
+				next = offset + 1
+			}
+			offset = ((length & 0x3F) << 8) | int(buf[offset])
+			jumps++
+			continue
 		}
+		if length > 63 || offset+length > len(buf) {
+			return "", offset
+		}
+		if name.Len() > 0 {
+			name.WriteByte('.')
+		}
+		name.Write(buf[offset : offset+length])
+		offset += length
 	}
-	return name, offset
+	return "", offset
 }
 
 func GetNameOffset(response []byte, offset int) int {
-	responseLen := len(response)
-
-	for {
-		if offset >= responseLen {
-			return 0
-		}
-		length := response[offset]
+	for offset >= 0 && offset < len(response) {
+		length := int(response[offset])
 		offset++
 		if length == 0 {
-			break
+			return offset
 		}
-		if length < 63 {
-			offset += int(length)
-			if offset+2 > responseLen {
+		if length&0xC0 == 0xC0 {
+			if offset >= len(response) {
 				return 0
 			}
-		} else {
-			offset++
-			break
+			return offset + 1
 		}
+		if length > 63 || offset+length > len(response) {
+			return 0
+		}
+		offset += length
 	}
-
-	return offset
+	return 0
 }
 
 func (records *DNSRecords) GetAnswers(response []byte, options ServerOptions) {
